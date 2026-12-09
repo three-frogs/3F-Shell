@@ -72,7 +72,7 @@ export const state = reactive({
   sysinfo: {} as Record<string, SysInfo>,
   showQueue: true,
   ready: false,
-  version: '0.3.0',
+  version: '0.3.1',
   downloadDir: '',
 })
 

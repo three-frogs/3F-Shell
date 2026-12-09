@@ -1,6 +1,6 @@
 ; 3F-Shell（Tauri v2 版）Windows 安装脚本 · Inno Setup 6
 #define MyAppName "3F-Shell"
-#define MyAppVersion "0.3.0"
+#define MyAppVersion "0.3.1"
 #define MyAppExeName "3f-shell.exe"
 
 [Setup]
@@ -32,6 +32,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\src-tauri\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; MinGW/GNU 工具链下 WebView2 为动态加载，必须随包分发（MSVC 构建可省）
+Source: "..\src-tauri\target\release\WebView2Loader.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "app.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]

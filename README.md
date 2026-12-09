@@ -196,3 +196,7 @@ pnpm tauri build                  # 官方 NSIS（需联网下载 NSIS）
 # 或：pnpm tauri build --no-bundle 后执行
 #     packaging\installer-tauri.iss（Inno Setup，输出 dist\3F-Shell-Setup-0.3.0.exe）
 ```
+
+### Windows 打包注意（MinGW 工具链）
+
+`cargo build` 会在 `target\release\` 生成 `WebView2Loader.dll`，**必须与 exe 同目录分发**，否则启动报「找不到 WebView2Loader.dll」。安装包脚本 `packaging/installer-tauri.iss` 已包含该 DLL；手工拷 exe 时记得一起拷。

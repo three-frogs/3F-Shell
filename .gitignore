@@ -18,3 +18,5 @@ crash.log
 /dist-ui/
 /node_modules/
 
+.tmp-portable/
+
