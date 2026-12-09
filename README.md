@@ -177,7 +177,7 @@ ui/                           # 前端源码（Vue 3 + TS）
 ├── components/               # Sidebar、TerminalView、FilePanel、TransferQueue、Icon、DialogHost
 └── lib/                      # store（状态与事件）、dialog（应用内输入框）、mock（仅 dev 预览）
 vite.config.ts                # root=ui，outDir=../dist-ui
-packaging/installer-tauri.iss # 新版安装包脚本（Inno Setup）
+packaging/installer.nsi       # NSIS 安装脚本（当前使用，本地 makensis 编译）
 ```
 
 数据目录：`%APPDATA%\3F-Shell`；首次启动若 exe 同目录存在旧 `accounts.tsv / recent.tsv / groups.tsv`，会自动复制迁移。
@@ -190,13 +190,24 @@ pnpm build
 # 本地调试（浏览器预览用 ui/lib/mock.ts 假后端）
 pnpm dev
 
-# 构建 exe 与安装包
+# 构建 exe（不打安装包）
 $env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
-pnpm tauri build                  # 官方 NSIS（需联网下载 NSIS）
-# 或：pnpm tauri build --no-bundle 后执行
-#     packaging\installer-tauri.iss（Inno Setup，输出 dist\3F-Shell-Setup-0.3.0.exe）
+pnpm build
+pnpm tauri build --no-bundle
+
+# 打 NSIS 安装包（本地 makensis，无需联网）
+cd packaging
+..\.tools\nsis\makensis.exe installer.nsi   # 输出 ..\dist\3F-Shell-<version>-setup.exe
 ```
 
 ### Windows 打包注意（MinGW 工具链）
 
-`cargo build` 会在 `target\release\` 生成 `WebView2Loader.dll`，**必须与 exe 同目录分发**，否则启动报「找不到 WebView2Loader.dll」。安装包脚本 `packaging/installer-tauri.iss` 已包含该 DLL；手工拷 exe 时记得一起拷。
+`cargo build` 会在 `target\release\` 生成 `WebView2Loader.dll`，**必须与 exe 同目录分发**，否则启动报「找不到 WebView2Loader.dll」。`packaging/installer.nsi` 已把该 DLL 打进安装包；手工拷 exe 时记得一起拷。
+
+### 为什么用本地 makensis 而不是 `pnpm tauri build`
+
+Tauri 官方 NSIS 打包会先下载 `nsis-3.13.zip` 与 `nsis_tauri_utils-v0.6.1` 插件；国内网络下这两步常报 `failed to bundle project: timeout: global`。因此本仓库改为：`--no-bundle` 只出 exe，再用本地 NSIS 3.x 编译 `packaging/installer.nsi`。
+
+准备本地 NSIS（一次性）：把 NSIS 3.x 安装目录复制到 `.tools/nsis/`（含 `makensis.exe`、`Include/`、`Stubs/`、`Contrib/`），或直接把系统已装的 NSIS 路径用于编译。
+
+安装包行为：按用户安装到 `%LOCALAPPDATA%\3F-Shell`（无需管理员），创建桌面与开始菜单快捷方式，写入「应用和功能」卸载项；安装前检测 WebView2 运行时缺失时提示并可打开官方下载页；卸载保留 `%APPDATA%\3F-Shell` 中的账号与分组数据。

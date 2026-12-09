@@ -20,3 +20,6 @@ crash.log
 
 .tmp-portable/
 
+.tools/
+.tmp-nsis-test/
+
