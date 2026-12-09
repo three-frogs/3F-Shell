@@ -155,3 +155,44 @@ egui 渲染需要 OpenGL 2.0+。**无独立显卡或通过远程桌面（RDP）�
     ├── ssh.rs                # SSH/SFTP 连接管理、PTY shell 通道、文件操作
     └── kbhook.rs             # Windows 键盘钩子 + Ctrl+C 全局热键
 ```
+
+## Tauri v2 版界面（v0.3.0）
+
+UI 层已用 **Tauri v2 + Vue 3 + Vite + xterm.js** 重写，SSH / SFTP / 传输队列等能力保留在 Rust 侧，通过 `invoke` 命令与事件驱动前端。
+
+```text
+src-tauri/                    # Tauri 应用（package: threef-shell，bin: 3f-shell）
+├── Cargo.toml
+├── tauri.conf.json           # 窗口 1360×860、最小 1080×660、前端产物 ../dist-ui
+├── capabilities/default.json
+├── icons/                    # 由 packaging/icon-1024.png 生成
+└── src/
+    ├── main.rs               # 入口：app_lib::run()
+    ├── lib.rs                # 全部 tauri 命令 + AppState + 终端会话驱动
+    ├── ssh.rs                # SSH/SFTP：连接、目录、上传下载、系统信息、PTY shell
+    ├── store.rs              # accounts.tsv / groups.tsv / recent.tsv（迁移至 %APPDATA%\3F-Shell）
+    └── trans.rs              # 顺序传输队列 + 150ms 节流进度事件
+ui/                           # 前端源码（Vue 3 + TS）
+├── App.vue                   # 布局：左栏 / 标签栏 / 终端 / 文件区 + 队列 / 状态栏
+├── components/               # Sidebar、TerminalView、FilePanel、TransferQueue、Icon、DialogHost
+└── lib/                      # store（状态与事件）、dialog（应用内输入框）、mock（仅 dev 预览）
+vite.config.ts                # root=ui，outDir=../dist-ui
+packaging/installer-tauri.iss # 新版安装包脚本（Inno Setup）
+```
+
+数据目录：`%APPDATA%\3F-Shell`；首次启动若 exe 同目录存在旧 `accounts.tsv / recent.tsv / groups.tsv`，会自动复制迁移。
+
+```powershell
+# 依赖与前端产物
+pnpm install
+pnpm build
+
+# 本地调试（浏览器预览用 ui/lib/mock.ts 假后端）
+pnpm dev
+
+# 构建 exe 与安装包
+$env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
+pnpm tauri build                  # 官方 NSIS（需联网下载 NSIS）
+# 或：pnpm tauri build --no-bundle 后执行
+#     packaging\installer-tauri.iss（Inno Setup，输出 dist\3F-Shell-Setup-0.3.0.exe）
+```

@@ -12,3 +12,9 @@ accounts.tsv
 transfers.log
 crash.log
 *.log
+
+# Tauri / 前端构建产物
+/src-tauri/target/
+/dist-ui/
+/node_modules/
+
