@@ -636,6 +636,8 @@ fn cpu_pct(line: &str) -> Option<f32> {
 /// 供 shell 会话使用的命令枚举。
 pub enum ShellCmd {
     Input(Vec<u8>),
+    /// 写入初始化脚本，并吞掉它在终端里的回显（用户看不到这段命令）
+    SilentInit(String),
     Resize(u32, u32),
     Close,
 }
@@ -644,7 +646,7 @@ pub enum ShellCmd {
 ///
 /// 登录后向 shell 注入一段 `PROMPT_COMMAND` / `precmd` 钩子，每次提示符出现时
 /// 输出 `ESC ] 7 ; file://host/path ST`，后端解析后即可让文件区跟随 `cd`。
-/// 首行先关闭回显，后续内容不会在终端里留痕；末尾擦掉首行残留。
+/// 注入文本的回显由 [`EchoFilter`] 从字节流里剔除，终端里不会出现脚本文本。
 /// 只对 bash / zsh 生效，其他 shell 返回 `None`（不做任何注入）。
 pub fn shell_hook(shell_path: &str) -> Option<String> {
     let name = shell_path
@@ -659,8 +661,147 @@ pub fn shell_hook(shell_path: &str) -> Option<String> {
         _ => return None,
     };
     Some(format!(
-        "__3f_osc7() {{ printf '\\033]7;file://%s%s\\033\\\\' \"${{HOSTNAME:-localhost}}\" \"${{PWD:-/}}\"; }}\n{register}\nstty echo 2>/dev/null; printf '\\033[1A\\033[2K\\r'\n"
+        "__3f_osc7() {{ printf '\\033]7;file://%s%s\\033\\\\' \"${{HOSTNAME:-localhost}}\" \"${{PWD:-/}}\"; }}\n{register}\n"
     ))
+}
+
+/// 吞掉注入脚本的回显。
+///
+/// shell 会把我们写进去的每一行原样回显（可能带 `\r`、可能被切分到多个数据块），
+/// 这里按字节比对待回显文本并把命中的部分丢掉；一旦实际输出与预期不符（例如 pty
+/// 关掉了回显，或者 shell 做了其他处理），立刻停止拦截并原样放行，不做任何猜测。
+struct EchoFilter {
+    want: Vec<u8>,
+    matched: usize,
+    pending: Vec<u8>,
+    active: bool,
+    started: std::time::Instant,
+}
+
+impl EchoFilter {
+    fn idle() -> Self {
+        Self {
+            want: Vec::new(),
+            matched: 0,
+            pending: Vec::new(),
+            active: false,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn arm(script: &str) -> Self {
+        Self {
+            want: script.as_bytes().to_vec(),
+            matched: 0,
+            pending: Vec::new(),
+            active: !script.is_empty(),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    fn push(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        if !self.active {
+            out.extend_from_slice(data);
+            return;
+        }
+        self.pending.extend_from_slice(data);
+        let mut i = 0;
+        while i < self.pending.len() && self.matched < self.want.len() {
+            let b = self.pending[i];
+            let expect = self.want[self.matched];
+            // readline 重绘可能插入终端控制序列，忽略
+            if b == 0x1b {
+                i = skip_escape(&self.pending, i);
+                continue;
+            }
+            if expect == b'\n' {
+                // 期望换行：接受 \n（可能带前置 \r）
+                if b == b'\r' {
+                    i += 1;
+                    continue;
+                }
+                if b == b'\n' {
+                    self.matched += 1;
+                    i += 1;
+                    continue;
+                }
+                self.active = false;
+                out.extend_from_slice(&self.pending);
+                self.pending.clear();
+                return;
+            }
+            // 行宽折行产生的换行/回车不算内容差异
+            if b == b'\r' || b == b'\n' {
+                i += 1;
+                continue;
+            }
+            if b == expect {
+                self.matched += 1;
+                i += 1;
+            } else {
+                // 与预期不符，说明不是注入脚本的回显：原样放行
+                self.active = false;
+                out.extend_from_slice(&self.pending);
+                self.pending.clear();
+                return;
+            }
+        }
+        if self.matched >= self.want.len() {
+            // 回显已全部命中并被丢弃；脚本执行完可能多出一个空行，一并去掉
+            let mut tail = &self.pending[i..];
+            if tail.starts_with(b"\r\n") {
+                tail = &tail[2..];
+            } else if tail.starts_with(b"\n") {
+                tail = &tail[1..];
+            }
+            out.extend_from_slice(tail);
+            self.active = false;
+            self.pending.clear();
+        } else if self.started.elapsed() > std::time::Duration::from_secs(3)
+            || self.pending.len() > 8192
+        {
+            // 迟迟等不到完整回显，放行，避免把终端输出卡住
+            self.active = false;
+            out.extend_from_slice(&self.pending);
+            self.pending.clear();
+        } else {
+            self.pending.drain(..i);
+        }
+    }
+}
+
+/// 跳过 `i` 处的一个终端控制序列，返回其后第一个字节的下标。
+fn skip_escape(bytes: &[u8], i: usize) -> usize {
+    let n = bytes.len();
+    if i + 1 >= n {
+        return n;
+    }
+    match bytes[i + 1] {
+        b'[' => {
+            let mut j = i + 2;
+            while j < n {
+                if (0x40..=0x7e).contains(&bytes[j]) {
+                    return j + 1;
+                }
+                j += 1;
+            }
+            n
+        }
+        b']' => {
+            let mut j = i + 2;
+            while j < n {
+                if bytes[j] == 0x07 {
+                    return j + 1;
+                }
+                if bytes[j] == 0x1b && j + 1 < n && bytes[j + 1] == b'\\' {
+                    return j + 2;
+                }
+                j += 1;
+            }
+            n
+        }
+        _ => (i + 2).min(n),
+    }
 }
 
 /// OSC 7 目录上报扫描器：从终端字节流里提取远端当前工作目录。
@@ -754,6 +895,7 @@ pub async fn run_shell<F, G>(
 {
     use tokio::io::AsyncWriteExt;
     let mut scanner = Osc7Scanner::new();
+    let mut echo = EchoFilter::idle();
     loop {
         tokio::select! {
             biased;
@@ -761,6 +903,14 @@ pub async fn run_shell<F, G>(
                 Some(ShellCmd::Input(bytes)) => {
                     let mut w = channel.make_writer();
                     if w.write_all(&bytes).await.is_err() {
+                        return;
+                    }
+                    let _ = w.flush().await;
+                }
+                Some(ShellCmd::SilentInit(script)) => {
+                    echo = EchoFilter::arm(&script);
+                    let mut w = channel.make_writer();
+                    if w.write_all(script.as_bytes()).await.is_err() {
                         return;
                     }
                     let _ = w.flush().await;
@@ -776,10 +926,14 @@ pub async fn run_shell<F, G>(
             },
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) => {
+                    let mut out = Vec::with_capacity(data.len());
+                    echo.push(&data, &mut out);
                     if let Some(p) = scanner.feed(&data) {
                         on_cwd(&p);
                     }
-                    on_data(&data);
+                    if !out.is_empty() {
+                        on_data(&out);
+                    }
                 }
                 Some(ChannelMsg::ExtendedData { data, .. }) => on_data(&data),
                 Some(ChannelMsg::Eof) | None => {
@@ -825,12 +979,57 @@ mod tests {
         let bash = shell_hook("/bin/bash").expect("bash 应注入钩子");
         assert!(bash.contains("PROMPT_COMMAND=\"__3f_osc7"));
         assert!(bash.contains(r"printf '\033]7;file://%s%s\033\\'"));
-        assert!(bash.ends_with("stty echo 2>/dev/null; printf '\\033[1A\\033[2K\\r'\n"));
+        assert!(!bash.contains("stty"), "不应再发送 stty 命令");
 
         let zsh = shell_hook("/usr/bin/zsh").expect("zsh 应注入钩子");
         assert!(zsh.contains("precmd_functions+=(__3f_osc7)"));
 
         assert!(shell_hook("/usr/bin/fish").is_none());
         assert!(shell_hook("/bin/sh").is_none());
+    }
+
+    #[test]
+    fn echo_filter_swallows_full_echo() {
+        let script = "a\nbb\n";
+        let mut f = EchoFilter::arm(script);
+        let mut out = Vec::new();
+        // shell 回显时用 \r\n
+        f.push(b"a\r\nbb\r\neric@host:~$ ", &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), "eric@host:~$ ");
+    }
+
+    #[test]
+    fn echo_filter_handles_split_chunks() {
+        let script = "a\nbb\n";
+        let mut f = EchoFilter::arm(script);
+        let mut out = Vec::new();
+        f.push(b"a\r", &mut out);
+        f.push(b"\nb", &mut out);
+        f.push(b"b\r\nprompt$ ", &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), "prompt$ ");
+    }
+
+    #[test]
+    fn echo_filter_tolerates_wrap_and_escape() {
+        let script = "__3f_osc7() { printf x; }\nPROMPT_COMMAND=\"__3f_osc7\"\n";
+        let mut f = EchoFilter::arm(script);
+        let mut out = Vec::new();
+        // 折行插入的 \r\n，以及 readline 重绘的 CSI 序列
+        f.push(
+            b"__3f_osc7() { pri\r\nntf x; }\r\nPROMPT_COM\x1b[KMAND=\"__3f_osc7\"\r\n$ ",
+            &mut out,
+        );
+        assert_eq!(String::from_utf8_lossy(&out), "$ ");
+    }
+
+    #[test]
+    fn echo_filter_passes_through_on_mismatch() {
+        let mut f = EchoFilter::arm("a\nbb\n");
+        let mut out = Vec::new();
+        f.push(b"Last login: Mon\r\n$ ", &mut out);
+        assert_eq!(String::from_utf8_lossy(&out), "Last login: Mon\r\n$ ");
+        // 失配后回到直通
+        f.push(b"more", &mut out);
+        assert!(String::from_utf8_lossy(&out).ends_with("more"));
     }
 }

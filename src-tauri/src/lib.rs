@@ -268,20 +268,13 @@ async fn ssh_connect(app: AppHandle, state: State<'_, AppState>, req: ConnectReq
     });
 
     // 注入 OSC 7 钩子：切换目录后把远端 cwd 上报给前端（仅 bash / zsh）
+    // 注入内容由 EchoFilter 吞掉回显，终端里不会出现这段脚本
     let hook = match state.ssh.exec(&id, "printf %s \"$SHELL\"").await {
         Ok(s) => ssh::shell_hook(s.trim()),
         Err(_) => None,
     };
-    if let Some(rest) = hook {
-        let tx = ctx.clone();
-        tauri::async_runtime::spawn(async move {
-            // 先关回显，后续注入内容不会在终端里留下命令历史
-            if tx.send(ShellCmd::Input(b"stty -echo 2>/dev/null\n".to_vec())).is_err() {
-                return;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-            let _ = tx.send(ShellCmd::Input(rest.into_bytes()));
-        });
+    if let Some(script) = hook {
+        let _ = ctx.send(ShellCmd::SilentInit(script));
     }
 
     // 记住本次连接

@@ -156,7 +156,7 @@ egui 渲染需要 OpenGL 2.0+。**无独立显卡或通过远程桌面（RDP）�
     └── kbhook.rs             # Windows 键盘钩子 + Ctrl+C 全局热键
 ```
 
-## Tauri v2 版界面（v0.3.2）
+## Tauri v2 版界面（v0.3.3）
 
 UI 层已用 **Tauri v2 + Vue 3 + Vite + xterm.js** 重写，SSH / SFTP / 传输队列等能力保留在 Rust 侧，通过 `invoke` 命令与事件驱动前端。
 
@@ -187,6 +187,7 @@ packaging/installer.nsi       # NSIS 安装脚本（当前使用，本地 makens
 - 连上会话后，文件区默认落在远端家目录（`pwd`），不再停在 `/`。
 - 后端在 bash / zsh 里注入 `PROMPT_COMMAND` / `precmd` 钩子，每次提示符出现时用 OSC 7（`ESC ] 7 ; file://host/path`）上报当前目录；`run_shell` 解析后发 `term:cwd` 事件，文件区随之切换（120ms 节流）。其他 shell 不做注入，文件区保持手动导航。
 - 工具栏「链接」按钮可临时关闭跟随；文件区自己的导航不影响终端。
+- 注入的钩子脚本在终端里**不会回显**：`ShellCmd::SilentInit` 写入脚本的同时启用 `EchoFilter`，按字节比对并丢弃这段回显（容忍分块传输、折行、readline 重绘控制序列）；一旦实际输出与预期不符就立即停止拦截并原样放行。脚本里也不再包含 `stty -echo`，避免 `stty` 命令本身在终端留下痕迹。
 - 上传失败若是远端权限问题，会明确提示「目标目录不可写」，并建议换到用户主目录。
 
 ```powershell
