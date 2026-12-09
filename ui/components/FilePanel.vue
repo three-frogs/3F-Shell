@@ -16,6 +16,14 @@
       <button class="tb-btn" title="删除" :disabled="!selected" @click="confirmDelete">
         <Icon name="trash" />
       </button>
+      <button
+        class="tb-btn"
+        :class="{ on: follow }"
+        :title="follow ? '文件区跟随终端目录（点击关闭）' : '跟随已关闭，点击重新跟随终端目录'"
+        @click="follow = !follow"
+      >
+        <Icon name="link" />
+      </button>
       <div class="tb-sep"></div>
       <div class="path-box">
         <Icon name="folder" :size="13" style="color: #f0b429" />
@@ -84,6 +92,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { fmtSize, state } from '../lib/store'
 import { askConfirm, askText } from '../lib/dialog'
@@ -110,6 +119,42 @@ const loading = ref(false)
 const activeCount = computed(
   () => state.transfers.filter((t) => t.status === 'running' || t.status === 'pending').length,
 )
+/** 是否让文件区跟随终端 `cd`（OSC 7 上报） */
+const follow = ref(true)
+
+let pendingCwd = ''
+let cwdTimer: number | undefined
+
+function errText(e: unknown, hint = ''): string {
+  const msg = String(e)
+  const tail = hint ? ` ${hint}` : ''
+  if (/permission denied|not permitted|EACCES|access denied/i.test(msg)) {
+    return `权限不足：${msg}${tail}`
+  }
+  return `${msg}${tail}`
+}
+
+/** 进入会话时先定位到远端家目录，避免默认停在 `/` 导致上传无权限 */
+async function initDir() {
+  selected.value = null
+  let home = '/'
+  try {
+    home = (await invoke<string>('pwd_home', { id: props.sessionId })) || '/'
+  } catch {
+    home = '/'
+  }
+  await load(home)
+}
+
+/** 终端 cd 后跟随切换目录（节流，避免连续切换时狂刷） */
+function followCwd(p: string) {
+  if (!follow.value || !p || p === path.value) return
+  pendingCwd = p
+  if (cwdTimer) window.clearTimeout(cwdTimer)
+  cwdTimer = window.setTimeout(() => {
+    if (pendingCwd) load(pendingCwd)
+  }, 120)
+}
 
 async function load(target: string) {
   loading.value = true
@@ -200,7 +245,7 @@ async function doUpload() {
     await invoke('transfer_upload', { id: props.sessionId, paths: files, remoteDir: path.value })
     emit('notify', `已加入上传队列（${files.length} 项）`)
   } catch (e: any) {
-    emit('notify', String(e), 'error')
+    emit('notify', errText(e, `（目标目录 ${path.value}）`), 'error')
   }
 }
 
@@ -227,8 +272,15 @@ function onKey(ev: KeyboardEvent) {
 
 // 拖拽上传：把文件拖到文件区即上传到当前目录
 let unDrop: (() => void) | null = null
+let unCwd: (() => void) | null = null
+
 onMounted(() => {
-  load('/')
+  initDir()
+  listen<{ id: string; path: string }>('term:cwd', (e) => {
+    if (e.payload.id === props.sessionId) followCwd(e.payload.path)
+  })
+    .then((fn) => (unCwd = fn))
+    .catch(() => {})
   getCurrentWebview()
     .onDragDropEvent(async (ev: any) => {
       if (ev.payload?.type === 'drop' && ev.payload.paths?.length) {
@@ -244,11 +296,44 @@ onMounted(() => {
     .catch(() => {})
 })
 
-onBeforeUnmount(() => unDrop?.())
+onBeforeUnmount(() => {
+  unDrop?.()
+  unCwd?.()
+  if (cwdTimer) window.clearTimeout(cwdTimer)
+})
 
 watch(
   () => props.sessionId,
-  () => load('/'),
+  () => initDir(),
+)
+
+// 上传完成后自动刷新当前目录（只处理本会话、当前目录的任务）
+const seenUp = new Set<string>()
+const seenErr = new Set<string>()
+watch(
+  () => state.transfers,
+  (list) => {
+    for (const t of list) {
+      if (t.session_id !== props.sessionId) continue
+      if (t.status === 'done' && t.dir === 'up' && !seenUp.has(t.id)) {
+        seenUp.add(t.id)
+        if (t.remote === path.value) load(path.value)
+      }
+      if (
+        t.status === 'error' &&
+        t.dir === 'up' &&
+        !seenErr.has(t.id) &&
+        /permission denied|not permitted|EACCES/i.test(t.error)
+      ) {
+        seenErr.add(t.id)
+        emit(
+          'notify',
+          `上传失败：目标目录 ${t.remote} 不可写，请换到有写权限的目录（如用户主目录）后重试`,
+          'error',
+        )
+      }
+    }
+  },
 )
 
 defineExpose({ refresh: () => load(path.value) })
@@ -263,5 +348,9 @@ defineExpose({ refresh: () => load(path.value) })
   font-size: 10px;
   line-height: 14px;
   padding: 0 5px;
+}
+.tb-btn.on {
+  color: var(--accent);
+  background: #eff6ff;
 }
 </style>

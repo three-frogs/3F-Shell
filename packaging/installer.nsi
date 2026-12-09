@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 32
 
 !define PRODUCT_NAME      "3F-Shell"
-!define PRODUCT_VERSION   "0.3.1"
+!define PRODUCT_VERSION   "0.3.2"
 !define PRODUCT_PUBLISHER "3F"
 !define PRODUCT_EXE       "3f-shell.exe"
 !define PRODUCT_ID        "3F-Shell"
@@ -26,7 +26,7 @@ RequestExecutionLevel user
 BrandingText "${PRODUCT_NAME} ${PRODUCT_VERSION}"
 XPStyle on
 
-VIProductVersion "0.3.1.0"
+VIProductVersion "0.3.2.0"
 VIAddVersionKey "ProductName"      "${PRODUCT_NAME}"
 VIAddVersionKey "CompanyName"      "${PRODUCT_PUBLISHER}"
 VIAddVersionKey "FileDescription"  "${PRODUCT_NAME} 安装程序"

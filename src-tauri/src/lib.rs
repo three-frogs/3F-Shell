@@ -64,6 +64,13 @@ struct TermClosed {
     id: String,
 }
 
+/// 远端 shell 的当前工作目录（OSC 7 上报），用于文件区跟随 `cd`。
+#[derive(Clone, Serialize)]
+struct TermCwd {
+    id: String,
+    path: String,
+}
+
 // ---------------- 账号 / 分组 / 最近会话 ----------------
 
 #[tauri::command]
@@ -223,27 +230,59 @@ async fn ssh_connect(app: AppHandle, state: State<'_, AppState>, req: ConnectReq
     // 打开交互式 shell 并驱动输出
     let channel = state.ssh.open_shell(&id, 140, 44).await?;
     let (ctx, crx) = mpsc::unbounded_channel::<ShellCmd>();
-    state.shells.lock().await.insert(id.clone(), ctx);
+    state.shells.lock().await.insert(id.clone(), ctx.clone());
 
     let app2 = app.clone();
     let sid = id.clone();
     let shells2 = state.shells.clone();
+    let app_cwd = app.clone();
+    let sid_cwd = sid.clone();
     tauri::async_runtime::spawn(async move {
         let app3 = app2.clone();
         let sid2 = sid.clone();
-        ssh::run_shell(channel, crx, move |bytes| {
-            let _ = app3.emit(
-                "term:data",
-                TermData {
-                    id: sid2.clone(),
-                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
-                },
-            );
-        })
+        ssh::run_shell(
+            channel,
+            crx,
+            move |bytes| {
+                let _ = app3.emit(
+                    "term:data",
+                    TermData {
+                        id: sid2.clone(),
+                        data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    },
+                );
+            },
+            move |path| {
+                let _ = app_cwd.emit(
+                    "term:cwd",
+                    TermCwd {
+                        id: sid_cwd.clone(),
+                        path: path.to_string(),
+                    },
+                );
+            },
+        )
         .await;
         shells2.lock().await.remove(&sid);
         let _ = app2.emit("term:closed", TermClosed { id: sid });
     });
+
+    // 注入 OSC 7 钩子：切换目录后把远端 cwd 上报给前端（仅 bash / zsh）
+    let hook = match state.ssh.exec(&id, "printf %s \"$SHELL\"").await {
+        Ok(s) => ssh::shell_hook(s.trim()),
+        Err(_) => None,
+    };
+    if let Some(rest) = hook {
+        let tx = ctx.clone();
+        tauri::async_runtime::spawn(async move {
+            // 先关回显，后续注入内容不会在终端里留下命令历史
+            if tx.send(ShellCmd::Input(b"stty -echo 2>/dev/null\n".to_vec())).is_err() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            let _ = tx.send(ShellCmd::Input(rest.into_bytes()));
+        });
+    }
 
     // 记住本次连接
     if req.remember {

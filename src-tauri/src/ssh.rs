@@ -640,18 +640,120 @@ pub enum ShellCmd {
     Close,
 }
 
+/// 交互式 shell 的目录上报钩子（OSC 7）。
+///
+/// 登录后向 shell 注入一段 `PROMPT_COMMAND` / `precmd` 钩子，每次提示符出现时
+/// 输出 `ESC ] 7 ; file://host/path ST`，后端解析后即可让文件区跟随 `cd`。
+/// 首行先关闭回显，后续内容不会在终端里留痕；末尾擦掉首行残留。
+/// 只对 bash / zsh 生效，其他 shell 返回 `None`（不做任何注入）。
+pub fn shell_hook(shell_path: &str) -> Option<String> {
+    let name = shell_path
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('-')
+        .to_string();
+    let register = match name.as_str() {
+        "bash" => r#"PROMPT_COMMAND="__3f_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}""#,
+        "zsh" => r#"precmd_functions+=(__3f_osc7)"#,
+        _ => return None,
+    };
+    Some(format!(
+        "__3f_osc7() {{ printf '\\033]7;file://%s%s\\033\\\\' \"${{HOSTNAME:-localhost}}\" \"${{PWD:-/}}\"; }}\n{register}\nstty echo 2>/dev/null; printf '\\033[1A\\033[2K\\r'\n"
+    ))
+}
+
+/// OSC 7 目录上报扫描器：从终端字节流里提取远端当前工作目录。
+///
+/// 序列可能在任意位置被切断，因此保留未消费的尾部字节等下一批数据。
+pub struct Osc7Scanner {
+    buf: Vec<u8>,
+}
+
+impl Default for Osc7Scanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Osc7Scanner {
+    pub fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    /// 输入新数据，若凑齐一条完整序列则返回其中的绝对路径。
+    pub fn feed(&mut self, data: &[u8]) -> Option<String> {
+        const TAG: &[u8] = b"\x1b]7;";
+        self.buf.extend_from_slice(data);
+        if self.buf.len() > 16 * 1024 {
+            let cut = self.buf.len() - 16 * 1024;
+            self.buf.drain(..cut);
+        }
+        let start = self.buf.windows(TAG.len()).position(|w| w == TAG)?;
+        let body = &self.buf[start + TAG.len()..];
+        let mut end: Option<(usize, usize)> = None;
+        let mut i = 0;
+        while i < body.len() {
+            if body[i] == 0x07 {
+                end = Some((i, 1));
+                break;
+            }
+            if body[i] == 0x1b && i + 1 < body.len() && body[i + 1] == b'\\' {
+                end = Some((i, 2));
+                break;
+            }
+            i += 1;
+        }
+        let (end, term) = end?;
+        let raw = String::from_utf8_lossy(&body[..end]).to_string();
+        let consumed = start + TAG.len() + end + term;
+        self.buf.drain(..consumed);
+        parse_osc7(&raw)
+    }
+}
+
+/// `file://host/path` -> `/path`
+fn parse_osc7(raw: &str) -> Option<String> {
+    let rest = raw.strip_prefix("file://")?;
+    let slash = rest.find('/')?;
+    Some(percent_decode(&rest[slash..]))
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
 /// 驱动一个 shell 通道：把远端输出通过回调送出，把命令写回远端。
 ///
 /// 用 `select!` 同时等待远端输出与前端命令，输入无需等待轮询周期，
-/// 尺寸变化也能即时下发到 PTY。
-pub async fn run_shell<F>(
+/// 尺寸变化也能即时下发到 PTY。输出同时喂给 OSC 7 扫描器，识别到目录变化
+/// 时通过 `on_cwd` 回调上报。
+pub async fn run_shell<F, G>(
     mut channel: Channel<client::Msg>,
     mut rx: tokio::sync::mpsc::UnboundedReceiver<ShellCmd>,
     on_data: F,
+    on_cwd: G,
 ) where
     F: Fn(&[u8]),
+    G: Fn(&str),
 {
     use tokio::io::AsyncWriteExt;
+    let mut scanner = Osc7Scanner::new();
     loop {
         tokio::select! {
             biased;
@@ -673,7 +775,12 @@ pub async fn run_shell<F>(
                 }
             },
             msg = channel.wait() => match msg {
-                Some(ChannelMsg::Data { data }) => on_data(&data),
+                Some(ChannelMsg::Data { data }) => {
+                    if let Some(p) = scanner.feed(&data) {
+                        on_cwd(&p);
+                    }
+                    on_data(&data);
+                }
                 Some(ChannelMsg::ExtendedData { data, .. }) => on_data(&data),
                 Some(ChannelMsg::Eof) | None => {
                     let _ = channel.eof().await;
@@ -682,5 +789,48 @@ pub async fn run_shell<F>(
                 Some(_) => {}
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc7_basic() {
+        let mut s = Osc7Scanner::new();
+        let data = b"\x1b]7;file://host/home/dev\x07dev@host:~$ ";
+        assert_eq!(s.feed(data).as_deref(), Some("/home/dev"));
+    }
+
+    #[test]
+    fn osc7_split_across_chunks_with_percent_escape() {
+        let mut s = Osc7Scanner::new();
+        // 序列被切成两批，且路径含 %20
+        assert_eq!(s.feed(b"\x1b]7;file://h/var/www/my").as_deref(), None);
+        assert_eq!(
+            s.feed(b"%20dir\x1b\\$ ").as_deref(),
+            Some("/var/www/my dir")
+        );
+    }
+
+    #[test]
+    fn osc7_ignores_plain_output() {
+        let mut s = Osc7Scanner::new();
+        assert_eq!(s.feed(b"total 12\ndrwxr-xr-x 2 root root\n").as_deref(), None);
+    }
+
+    #[test]
+    fn hook_generated_for_bash_and_zsh_only() {
+        let bash = shell_hook("/bin/bash").expect("bash 应注入钩子");
+        assert!(bash.contains("PROMPT_COMMAND=\"__3f_osc7"));
+        assert!(bash.contains(r"printf '\033]7;file://%s%s\033\\'"));
+        assert!(bash.ends_with("stty echo 2>/dev/null; printf '\\033[1A\\033[2K\\r'\n"));
+
+        let zsh = shell_hook("/usr/bin/zsh").expect("zsh 应注入钩子");
+        assert!(zsh.contains("precmd_functions+=(__3f_osc7)"));
+
+        assert!(shell_hook("/usr/bin/fish").is_none());
+        assert!(shell_hook("/bin/sh").is_none());
     }
 }
